@@ -25,8 +25,19 @@ The model is scored on alerts it was not trained on. The data includes honest
 customers who look suspicious: cash businesses, travellers and people making
 large one-off payments. Results on real data would differ.
 
+## What I changed after testing the agent
+I checked the agent's first reports against the data. One said six of eight payments
+were above the customer's median. All eight were. The agent had the right rows but
+counted them wrongly.
+
+I added `get_amount_comparison`, which does the counting in SQL, and told the agent not
+to count for itself. The next report I checked had every number right, though one phrase
+overstated the customer's usual activity. That is why a person still reviews each report.
+
+![AI case report](docs/ai-case-report.png)
+
 ## Agent safety
-- It can only use four read-only lookups, locked to the customer in the alert. It cannot write SQL.
+- It can only use five read-only lookups, locked to the customer in the alert. It cannot write SQL.
 - A report is rejected if it cites a transaction the agent never looked up.
 - It stops after eight turns and only recommends. A person decides.
 
@@ -48,20 +59,19 @@ python src/app.py
 
 Then open http://localhost:8000. Run the tests with `pytest`.
 
-`--offline` uses a fixed template, not AI. To run the AI agent, get a key from
-the Claude Console (usage is billed), then:
+`--offline` uses a fixed template, not AI. To run the AI agent, sign in with the
+Claude CLI (`ant auth login`) or set `ANTHROPIC_API_KEY`. Usage is billed. Then run:
 
 ```
-export ANTHROPIC_API_KEY=your-key
 python src/investigate.py --limit 3
 ```
 
-Never commit your key to GitHub. The dashboard has no login, so run it only on your own computer.
+If PostgreSQL asks for a password, set `PGUSER` and `PGPASSWORD` first. Never commit
+a key or password. The dashboard has no login, so run it only on your own computer.
 
 ## Next steps
-- [ ] Validation rules 6 and 7 in `sql/02_validate.sql`
 - [ ] Catch more of the 20 customers the rules miss
 - [ ] Compare the agent's recommendations with the answer key
 - [ ] Add a login, then host on AWS
 
-Built from an AI-assisted starter.
+Built by Sheikh Lennox Zvinowanda from an AI-assisted starter.
