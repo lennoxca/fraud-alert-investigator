@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fraud Alert Investigator</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Fraud Alert Investigator</h1>
+  <p id="counts"></p>
+</header>
+<main>
+  <nav aria-label="Alerts">
+    <label>Show
+      <select id="filter">
+        <option value="ready">Ready to review</option>
+        <option value="all">All alerts</option>
+        <option value="decided">Decided</option>
+      </select>
+    </label>
+    <ul id="alerts"></ul>
+  </nav>
+  <section id="detail" aria-live="polite"></section>
+</main>
+<div id="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
