@@ -1,16 +1,17 @@
--- Everything lands in raw_transactions as text first, so one bad value
--- cannot stop the whole load. Validation then sorts rows into
--- transactions (clean) or rejected_transactions (with a reason).
-DROP TABLE IF EXISTS case_reports, alerts, rejected_transactions, transactions, raw_transactions, customers CASCADE;
-
-CREATE TABLE customers (
+-- A database holds one immutable input snapshot. Never drop review records.
+CREATE TABLE IF NOT EXISTS input_snapshot (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    digest TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS customers (
     customer_id   TEXT PRIMARY KEY,
     full_name     TEXT NOT NULL,
     home_country  TEXT NOT NULL,
     opened_on     DATE NOT NULL
 );
 
-CREATE TABLE raw_transactions (
+CREATE TABLE IF NOT EXISTS raw_transactions (
     row_id          BIGSERIAL PRIMARY KEY,
     transaction_id  TEXT,
     customer_id     TEXT,
@@ -21,7 +22,7 @@ CREATE TABLE raw_transactions (
     country         TEXT
 );
 
-CREATE TABLE transactions (
+CREATE TABLE IF NOT EXISTS transactions (
     transaction_id  TEXT PRIMARY KEY,
     customer_id     TEXT NOT NULL REFERENCES customers,
     occurred_at     TIMESTAMP NOT NULL,
@@ -30,9 +31,9 @@ CREATE TABLE transactions (
     type            TEXT NOT NULL,
     country         TEXT NOT NULL
 );
-CREATE INDEX ON transactions (customer_id, occurred_at);
+CREATE INDEX IF NOT EXISTS tx_customer_time ON transactions (customer_id, occurred_at);
 
-CREATE TABLE rejected_transactions (
+CREATE TABLE IF NOT EXISTS rejected_transactions (
     row_id          BIGINT NOT NULL REFERENCES raw_transactions,
     transaction_id  TEXT,
     reason          TEXT NOT NULL,
