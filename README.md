@@ -74,4 +74,4 @@ a key or password. The dashboard has no login, so run it only on your own comput
 - [ ] Compare the agent's recommendations with the answer key
 - [ ] Add a login, then host on AWS
 
-Built by Sheikh Lennox Zvinowanda from an AI-assisted starter.
+Built by Sheikh Lennox Zvinowanda 
