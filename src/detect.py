@@ -3,19 +3,23 @@
 Rules are easy to explain to a reviewer but also flag honest customers.
 The model learns which alerts tend to be real, so reviewers see those first.
 """
+import argparse
+import json
 import math
 
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from db import connect, read_json, run_sql_file
+from db import ROOT, connect, read_json, run_sql_file
 
 HOME_REGION = {"CA", "US"}
-FEATURES = ["count", "log_total", "times_typical", "hours_long", "similar_before"]
+PATTERNS = ["structuring", "rapid_movement", "account_takeover"]
+FEATURES = ["count", "log_total", "times_typical", "hours_long", "similar_before", "no_history"] + PATTERNS
+MODEL = ROOT / "models" / "ranking.json"
 
 
 def similar_activity(tx, pattern):
@@ -50,7 +54,9 @@ def rapid_movement(tx):
 
 def find_alerts(tx):
     """Run every rule on one customer's transactions, sorted by time."""
-    tx = tx.sort_values("occurred_at")
+    if "currency" in tx:
+        tx = tx[tx.currency == "CAD"]
+    tx = tx.sort_values(["occurred_at", "transaction_id"])
     found = {
         "structuring": first_burst(similar_activity(tx, "structuring"), 3, pd.Timedelta(days=7)),
         "rapid_movement": rapid_movement(tx),
@@ -62,9 +68,11 @@ def find_alerts(tx):
 def describe(tx, pattern, rows):
     """Turn an alert into the numbers that the model learns from."""
     start, end = rows.occurred_at.min(), rows.occurred_at.max()
-    others = tx[~tx.transaction_id.isin(rows.transaction_id)]
-    total = float(rows.amount.sum())
-    typical = float(others.amount.median()) if len(others) else 1.0
+    others = tx[tx.occurred_at < start]
+    if "currency" in others:
+        others = others[others.currency == "CAD"]
+    total = round(float(rows.amount.sum()), 2)
+    typical = float(others.amount.median()) if len(others) else None
     return {
         "pattern": pattern,
         "window_start": start,
@@ -73,52 +81,124 @@ def describe(tx, pattern, rows):
         "total": total,
         "count": len(rows),
         "log_total": math.log10(total),
-        "times_typical": min(float(rows.amount.astype(float).mean()) / max(typical, 1.0), 500),
+        "times_typical": min(total / len(rows) / typical, 500) if typical else 0.0,
+        "no_history": int(typical is None),
         "hours_long": (end - start).total_seconds() / 3600,
-        "similar_before": int((similar_activity(others, pattern).occurred_at < start).sum()),
+        "similar_before": len(similar_activity(others, pattern)),
     }
 
 
-def main():
-    with connect() as conn:
-        rows = conn.execute("SELECT transaction_id, customer_id, occurred_at, amount::float8, type, country "
-                            "FROM transactions").fetchall()
-        tx = pd.DataFrame(rows, columns=["transaction_id", "customer_id", "occurred_at", "amount", "type", "country"])
+def build_alerts(tx):
+    found = []
+    cad = tx[tx.currency == "CAD"] if "currency" in tx else tx
+    for customer_id, group in cad.groupby("customer_id"):
+        for pattern, hit in find_alerts(group).items():
+            found.append({"customer_id": customer_id, **describe(group, pattern, hit)})
+    return pd.DataFrame(found)
 
-        found = []
-        for customer_id, group in tx.groupby("customer_id"):
-            for pattern, hit in find_alerts(group).items():
-                found.append({"customer_id": customer_id, **describe(group, pattern, hit)})
-        alerts = pd.DataFrame(found)
 
-        # The labels are only used to train and score, never to raise an alert.
-        labels = read_json("fraud_labels")
-        alerts["is_fraud"] = [any(t in labels for t in ids) for ids in alerts.transaction_ids]
+def features(alerts):
+    x = alerts.copy()
+    for pattern in PATTERNS:
+        x[pattern] = (x.pattern == pattern).astype(int)
+    return x[FEATURES].astype(float)
 
-        # Each alert is scored by a model that never saw that alert in training.
-        X = pd.concat([alerts[FEATURES], pd.get_dummies(alerts.pattern)], axis=1).astype(float)
-        model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
-        folds = StratifiedKFold(5, shuffle=True, random_state=42)
-        alerts["priority"] = cross_val_predict(model, X, alerts.is_fraud, cv=folds, method="predict_proba")[:, 1]
 
+def pipeline():
+    return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+
+
+def save_model(model, path=MODEL):
+    scaler, classifier = model.steps[0][1], model.steps[1][1]
+    payload = {"version": 1, "features": FEATURES, "mean": scaler.mean_.tolist(),
+               "scale": scaler.scale_.tolist(), "weights": classifier.coef_[0].tolist(),
+               "intercept": float(classifier.intercept_[0])}
+    path.parent.mkdir(exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False))
+    tmp.replace(path)
+
+
+def score(alerts, path=MODEL):
+    """Score new alerts from JSON parameters without loading the answer key."""
+    data = json.loads(path.read_text())
+    if data["version"] != 1 or data["features"] != FEATURES:
+        raise ValueError("Model schema mismatch. Retrain the model.")
+    x = (features(alerts) - data["mean"]) / data["scale"]
+    logits = x.to_numpy() @ data["weights"] + data["intercept"]
+    return [1 / (1 + math.exp(-max(-700, min(700, value)))) for value in logits]
+
+
+def store(conn, alerts, source):
+    run_sql_file(conn, "03_alerts.sql")
+    for a in alerts.sort_values(["priority", "customer_id"], ascending=[False, True]).itertuples():
+        conn.execute(
+            "INSERT INTO alerts (customer_id, pattern, window_start, window_end, total_amount, "
+            "transaction_ids, priority, score_source) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (customer_id, pattern, transaction_ids) DO UPDATE SET "
+            "priority = EXCLUDED.priority, score_source = EXCLUDED.score_source "
+            "WHERE NOT EXISTS (SELECT 1 FROM case_reports r WHERE r.alert_id = alerts.alert_id)",
+            (a.customer_id, a.pattern, a.window_start.to_pydatetime(), a.window_end.to_pydatetime(),
+             round(a.total, 2), a.transaction_ids, float(a.priority), source))
+
+
+def evaluate(tx, alerts, labels):
+    y = alerts.transaction_ids.map(lambda ids: any(t in labels for t in ids))
+    x = features(alerts)
+    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+    predictions = cross_val_predict(pipeline(), x, y, groups=alerts.customer_id,
+                                    cv=cv, method="predict_proba")[:, 1]
+    ranked = alerts.assign(priority=predictions, positive=y)
+    owners = set(tx.loc[tx.transaction_id.isin(labels), "customer_id"])
+    found = set(ranked.loc[y, "customer_id"])
+    k = min(50, len(ranked))
+    print(f"Customer recall: {len(found)}/{len(owners)}; alert precision: {y.sum()}/{len(y)}")
+    for name, key in (("By total", "total"), ("By model", "priority")):
+        top = ranked.sort_values([key, "customer_id"], ascending=[False, True]).head(k)
+        print(f"{name}, top {k}: {top.positive.sum()}/{k}")
+    print(f"Out-of-fold average precision: {average_precision_score(y, predictions):.4f}")
+    cutoff = pd.Timestamp("2026-11-01")
+    before = alerts.window_end < cutoff
+    if y[before].nunique() == 2 and y[~before].nunique() == 2:
+        later = pipeline().fit(x[before], y[before]).predict_proba(x[~before])[:, 1]
+        print(f"November onward: {sum(~before)} alerts, {y[~before].sum()} positive, "
+              f"average precision {average_precision_score(y[~before], later):.4f}")
+    return ranked
+
+
+def run(conn, mode):
+    columns = ["transaction_id", "customer_id", "occurred_at", "amount", "type", "country", "currency"]
+    rows = conn.execute("SELECT transaction_id, customer_id, occurred_at, amount::float8, type, country, "
+                        "currency FROM transactions ORDER BY customer_id, occurred_at, transaction_id").fetchall()
+    tx = pd.DataFrame(rows, columns=columns)
+    alerts = build_alerts(tx)
+    print(f"{len(tx)} clean rows, {(tx.currency == 'CAD').sum()} CAD, {len(alerts)} alerts.")
+    if alerts.empty:
         run_sql_file(conn, "03_alerts.sql")
-        for a in alerts.sort_values("priority", ascending=False).itertuples():
-            conn.execute(
-                "INSERT INTO alerts (customer_id, pattern, window_start, window_end, total_amount, "
-                "transaction_ids, priority) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (a.customer_id, a.pattern, a.window_start.to_pydatetime(), a.window_end.to_pydatetime(),
-                 round(a.total, 2), a.transaction_ids, float(a.priority)))
+        return
+    if mode == "score":
+        alerts["priority"] = score(alerts)
+        store(conn, alerts, "saved_model")
+        return
+    labels = read_json("fraud_labels")
+    if mode == "train":
+        y = alerts.transaction_ids.map(lambda ids: any(t in labels for t in ids))
+        if y.nunique() < 2:
+            raise ValueError("Training needs both positive and negative alerts.")
+        save_model(pipeline().fit(features(alerts), y))
+        print(f"Saved model to {MODEL}")
+        return
+    ranked = evaluate(tx, alerts, labels)
+    if mode == "demo":
+        store(conn, ranked, "out_of_fold")
 
-    owner = dict(zip(tx.transaction_id, tx.customer_id))
-    fraudsters = {owner[t] for t in labels if t in owner}
-    caught = set(alerts[alerts.is_fraud].customer_id)
-    top = alerts.nlargest(50, "priority")
-    print(f"Rules raised {len(alerts)} alerts from {len(tx)} transactions.")
-    print(f"  Recall:    {len(caught)}/{len(fraudsters)} suspicious customers caught ({len(caught) / len(fraudsters):.0%})")
-    print(f"  Precision: {alerts.is_fraud.sum()}/{len(alerts)} alerts were real ({alerts.is_fraud.mean():.0%})")
-    print("Ranking model, scored on alerts it was not trained on:")
-    print(f"  Precision in the top 50: {top.is_fraud.mean():.0%}")
-    print(f"  Average precision:       {average_precision_score(alerts.is_fraud, alerts.priority):.2f}")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["demo", "evaluate", "train", "score"], nargs="?", default="demo")
+    args = parser.parse_args()
+    with connect() as conn:
+        run(conn, args.mode)
 
 
 if __name__ == "__main__":
